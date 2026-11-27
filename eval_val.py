@@ -9,7 +9,7 @@ import torchvision
 from tqdm import tqdm
 
 from arguments import ModelParams, PipelineParams
-from gaussian_renderer_DoG import render_DoG
+from gaussian_renderer import render_DoG
 from scene import GaussianModel
 from scene.dataset_readers import readColmapSceneInfo
 from utils.camera_utils import cameraList_from_camInfos

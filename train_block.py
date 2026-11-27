@@ -24,10 +24,7 @@ from tqdm import tqdm
 from argparse import ArgumentParser, Namespace
 
 from utils.loss_utils import l1_loss, ssim
-from gaussian_renderer_pup import render_pup
-from gaussian_renderer import render, network_gui
-from gaussian_renderer_DoG import render_DoG
-from gaussian_renderer_DoG_report import render_DoG_report
+from gaussian_renderer import render, render_DoG
 from scene import Scene, GaussianModel
 from utils.general_utils import safe_state
 from utils.image_utils import psnr
@@ -69,20 +66,20 @@ def reconstruction_detection(scene, gaussians, pipe, background, dataset, size):
 def loss_func(view, gaussians, pipeline, background, scores, dataset, size, gt):
     img_scores = torch.zeros_like(scores)
     img_scores.requires_grad = False
-    image = render_pup(view, gaussians, pipeline, background,
-                       use_trained_exp=dataset.train_test_exp,
-                       separate_sh=SEPARATE_SH,
-                       scores=img_scores)['render']
+    image = render(view, gaussians, pipeline, background,
+                   use_trained_exp=dataset.train_test_exp,
+                   separate_sh=SEPARATE_SH,
+                   scores=img_scores)['render']
     return l1_loss(gt, image)
 
 
 def score_func(view, gaussians, pipeline, background, scores, dataset, size, gt):
     img_scores = torch.zeros_like(scores)
     img_scores.requires_grad = True
-    image = render_pup(view, gaussians, pipeline, background,
-                       use_trained_exp=dataset.train_test_exp,
-                       separate_sh=SEPARATE_SH,
-                       scores=img_scores)['render']
+    image = render(view, gaussians, pipeline, background,
+                   use_trained_exp=dataset.train_test_exp,
+                   separate_sh=SEPARATE_SH,
+                   scores=img_scores)['render']
     spatial_seed = image.sum()
     spatial_seed.backward()
     per_view_loss = l1_loss(gt, image)
@@ -200,22 +197,6 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     progress_bar = tqdm(range(first_iter, opt.iterations), desc="Training progress")
     first_iter += 1
     for iteration in range(first_iter, opt.iterations + 1):
-        if network_gui.conn == None:
-            network_gui.try_connect()
-        while network_gui.conn != None:
-            try:
-                net_image_bytes = None
-                custom_cam, do_training, pipe.convert_SHs_python, pipe.compute_cov3D_python, keep_alive, scaling_modifer = network_gui.receive()
-                if custom_cam != None:
-                    net_image = render_pup(custom_cam, gaussians, pipe, background, scaling_modifier=scaling_modifer,
-                                           use_trained_exp=dataset.train_test_exp, separate_sh=SEPARATE_SH)["render"]
-                    net_image_bytes = memoryview((torch.clamp(net_image, min=0, max=1.0) * 255).byte().permute(1, 2, 0).contiguous().cpu().numpy())
-                network_gui.send(net_image_bytes, dataset.source_path)
-                if do_training and ((iteration < int(opt.iterations)) or not keep_alive):
-                    break
-            except Exception as e:
-                network_gui.conn = None
-
         iter_start.record()
 
         gaussians.update_learning_rate(iteration)
@@ -245,8 +226,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                                   opt.dog_grad_threshold, iteration)
 
         if iteration < opt.optimizing_spa_stop_iter:
-            render_pkg = render_pup(viewpoint_cam, gaussians, pipe, bg,
-                                    use_trained_exp=dataset.train_test_exp, separate_sh=SEPARATE_SH)
+            render_pkg = render(viewpoint_cam, gaussians, pipe, bg,
+                                use_trained_exp=dataset.train_test_exp, separate_sh=SEPARATE_SH)
         else:
             render_pkg = render_DoG(viewpoint_cam, gaussians, pipe, bg,
                                     use_trained_exp=dataset.train_test_exp, separate_sh=SEPARATE_SH)
@@ -293,9 +274,10 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 progress_bar.close()
 
             # Log and save
-            report_render = render if iteration < opt.optimizing_spa_stop_iter else render_DoG_report
+            report_render = render if iteration < opt.optimizing_spa_stop_iter else render_DoG
             training_report(tb_writer, iteration, Ll1, loss, l1_loss, iter_start.elapsed_time(iter_end), testing_iterations,
-                            scene, report_render, (pipe, background, 1., SEPARATE_SH, None, dataset.train_test_exp), dataset.train_test_exp)
+                            scene, report_render, dict(pipe=pipe, bg_color=background, separate_sh=SEPARATE_SH,
+                                                       use_trained_exp=dataset.train_test_exp), dataset.train_test_exp)
             if (iteration in saving_iterations):
                 print("\n[ITER {}] Saving Gaussians".format(iteration))
                 save_with_dog_mask(scene, gaussians, iteration)
@@ -401,7 +383,7 @@ def training_report(tb_writer, iteration, Ll1, loss, l1_loss, elapsed, testing_i
         l1_test = 0.0
         psnr_test = 0.0
         for viewpoint in cams:
-            image = torch.clamp(renderFunc(viewpoint, scene.gaussians, *renderArgs)["render"], 0.0, 1.0)
+            image = torch.clamp(renderFunc(viewpoint, scene.gaussians, **renderArgs)["render"], 0.0, 1.0)
             gt_image = torch.clamp(viewpoint.original_image.to("cuda"), 0.0, 1.0)
             l1_test += l1_loss(image, gt_image).mean().double()
             psnr_test += psnr(image, gt_image).mean().double()
@@ -418,14 +400,11 @@ if __name__ == "__main__":
     lp = ModelParams(parser)
     op = OptimizationParams(parser)
     pp = PipelineParams(parser)
-    parser.add_argument('--ip', type=str, default="127.0.0.1")
-    parser.add_argument('--port', type=int, default=6009)
     parser.add_argument('--debug_from', type=int, default=-1)
     parser.add_argument('--detect_anomaly', action='store_true', default=False)
     parser.add_argument("--test_iterations", nargs="+", type=int, default=[])
     parser.add_argument("--save_iterations", nargs="+", type=int, default=[])
     parser.add_argument("--quiet", action="store_true")
-    parser.add_argument('--disable_viewer', action='store_true', default=False)
     parser.add_argument("--checkpoint_iterations", nargs="+", type=int, default=[])
     parser.add_argument("--start_checkpoint", type=str, default=None)
     parser.add_argument("--blocks_info", type=str, required=True)
@@ -444,9 +423,6 @@ if __name__ == "__main__":
     # Initialize system state (RNG)
     safe_state(args.quiet)
 
-    # Start GUI server, configure and run training
-    if not args.disable_viewer:
-        network_gui.init(args.ip, args.port)
     torch.autograd.set_detect_anomaly(args.detect_anomaly)
     training(lp.extract(args), op.extract(args), pp.extract(args), args.test_iterations, args.save_iterations,
              args.checkpoint_iterations, args.start_checkpoint, args.debug_from, block_bbx_expand, args.freq_loss_weight)

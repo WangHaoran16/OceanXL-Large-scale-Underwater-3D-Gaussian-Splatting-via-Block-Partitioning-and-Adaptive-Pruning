@@ -115,7 +115,26 @@ __global__ void checkFrustum(int P,
 	present[idx] = in_frustum(idx, orig_points, viewmatrix, projmatrix, false, p_view);
 }
 
-// Generates one key/value pair for all Gaussian / tile overlaps. 
+__device__ inline float min_power_edge(const float a, const float b, const float c, const float fixed, const float lo, const float hi)
+{
+	const float t = fminf(fmaxf(-b * fixed / a, lo), hi);
+	return 0.5f * (a * t * t + c * fixed * fixed) + b * t * fixed;
+}
+
+__device__ inline float min_power_rect(const float4 co, const float2 mean, const glm::vec2 rect_min, const glm::vec2 rect_max)
+{
+	const float x0 = rect_min.x - mean.x, x1 = rect_max.x - mean.x;
+	const float y0 = rect_min.y - mean.y, y1 = rect_max.y - mean.y;
+	if (x0 <= 0.0f && x1 >= 0.0f && y0 <= 0.0f && y1 >= 0.0f)
+		return 0.0f;
+	float m = min_power_edge(co.x, co.y, co.z, y0, x0, x1);
+	m = fminf(m, min_power_edge(co.x, co.y, co.z, y1, x0, x1));
+	m = fminf(m, min_power_edge(co.z, co.y, co.x, x0, y0, y1));
+	m = fminf(m, min_power_edge(co.z, co.y, co.x, x1, y0, y1));
+	return m;
+}
+
+// Generates one key/value pair for all Gaussian / tile overlaps.
 // Run once per Gaussian (1:N mapping).
 __global__ void duplicateWithKeys(
 	int P,
@@ -139,6 +158,7 @@ __global__ void duplicateWithKeys(
 	{
 		// Find this Gaussian's offset in buffer for writing keys/values.
 		uint32_t off = (idx == 0) ? 0 : offsets[idx - 1];
+		const uint32_t offset_to = offsets[idx];
 		uint2 rect_min, rect_max;
 
 		if(rects == nullptr)
@@ -146,22 +166,48 @@ __global__ void duplicateWithKeys(
 		else
 			getRect(points_xy[idx], rects[idx], rect_min, rect_max, grid);
 
-		// For each tile that the bounding rect overlaps, emit a 
+		const float2 xy = points_xy[idx];
+		const float4 co = conic_opacity[idx];
+		const float opacity_threshold = 1.0f / 255.0f;
+		const float opacity_factor_threshold = logf(co.w / opacity_threshold) + 0.01f;
+		const bool has_dog = dog_conic_opacity != nullptr && dog_conic_opacity[idx].w > 0.0f;
+		const float4 dog_co = has_dog ? dog_conic_opacity[idx] : co;
+		const float dog_opacity_factor_threshold = has_dog ? logf(dog_co.w / opacity_threshold) + 0.01f : 0.0f;
+
+		// For each tile that the bounding rect overlaps, emit a
 		// key/value pair. The key is |  tile ID  |      depth      |,
-		// and the value is the ID of the Gaussian. Sorting the values 
+		// and the value is the ID of the Gaussian. Sorting the values
 		// with this key yields Gaussian IDs in a list, such that they
-		// are first sorted by tile and then by depth. 
+		// are first sorted by tile and then by depth.
 		for (int y = rect_min.y; y < rect_max.y; y++)
 		{
 			for (int x = rect_min.x; x < rect_max.x; x++)
 			{
-				uint64_t key = y * grid.x + x;
-				key <<= 32;
-				key |= *((uint32_t*)&depths[idx]);
-				gaussian_keys_unsorted[off] = key;
-				gaussian_values_unsorted[off] = idx;
-				off++;
+				const glm::vec2 tile_min(x * BLOCK_X, y * BLOCK_Y);
+				const glm::vec2 tile_max((x + 1) * BLOCK_X - 1, (y + 1) * BLOCK_Y - 1);
+
+				bool keep = min_power_rect(co, xy, tile_min, tile_max) <= opacity_factor_threshold;
+				if (!keep && has_dog)
+					keep = min_power_rect(dog_co, xy, tile_min, tile_max) <= dog_opacity_factor_threshold;
+
+				if (keep) {
+					uint64_t key = y * grid.x + x;
+					key <<= 32;
+					key |= *((uint32_t*)&depths[idx]);
+					gaussian_keys_unsorted[off] = key;
+					gaussian_values_unsorted[off] = idx;
+					off++;
+				}
 			}
+		}
+
+		for (; off < offset_to; ++off) {
+			uint64_t key = (uint32_t) -1;
+			key <<= 32;
+			const float depth = FLT_MAX;
+			key |= *((uint32_t*)&depth);
+			gaussian_values_unsorted[off] = static_cast<uint32_t>(-1);
+			gaussian_keys_unsorted[off] = key;
 		}
 	}
 }

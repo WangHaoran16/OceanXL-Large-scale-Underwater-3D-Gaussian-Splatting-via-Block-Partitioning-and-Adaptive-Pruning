@@ -128,7 +128,7 @@ def step_train(cfg, blocks=None, force=False):
         cmd = [sys.executable, "train_block.py",
                "-s", os.path.join(cfg["out"], "block_colmap", f"block_{b}"), "-m", model,
                "--blocks_info", blocks_info, "--block_id", str(b),
-               "-r", "960",
+               "-r", "1",
                "--data_device", cfg["data_device"],
                "--sh_degree", str(cfg["sh_degree"]),
                "--iterations", str(cfg["iterations"]),
@@ -151,7 +151,7 @@ def step_train(cfg, blocks=None, force=False):
                "--ucd_spsa_c", str(cfg["ucd_spsa_c"]),
                "--freq_loss_weight", str(cfg["freq_loss_weight"]),
                "--densify_mode", "free", "--resolution_mode", "const",
-               "--disable_viewer", "--quiet"]
+               "--quiet"]
         if not cfg["ucd"]:
             cmd.append("--no_ucd")
         t0 = time.time()
